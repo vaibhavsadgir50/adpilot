@@ -1,4 +1,4 @@
-// UI: hash router + views. All data lives in localStorage (demo only).
+// UI: hash router + views. Auth and data are stored in Supabase (see schema.sql).
 const C = Core;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const fmt = {
@@ -10,22 +10,51 @@ const METRICS = {
   clicks: ['Clicks', fmt.num], impr: ['Impressions', fmt.num], cost: ['Cost', fmt.money],
   conv: ['Conversions', fmt.num], ctr: ['CTR', fmt.pct], cpc: ['Avg. CPC', fmt.money],
 };
-const uid = () => Math.random().toString(36).slice(2, 10);
+const uid = () => crypto.randomUUID(); // campaigns.id is a uuid column
 const ui = { range: 30, metric: 'clicks', status: 'All', q: '', signup: false, seed: '' };
 
-let session = JSON.parse(localStorage.getItem('adp:session') || 'null');
-let db = null;
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY); // from config.js
+let session = null; // {id, email, name}
+let db = null;      // {campaigns, history}: mirror of the Supabase tables
+let pending = [];   // history rows not yet inserted
+
+const toSession = u => ({ id: u.id, email: u.email, name: u.user_metadata?.name || u.email });
 
 // ---------- data ----------
-function load() {
-  db = JSON.parse(localStorage.getItem('adp:data:' + session.email) || 'null') || seed();
+async function load() {
+  const [camps, hist] = await Promise.all([
+    sb.from('campaigns').select('data').order('created_at'),
+    sb.from('history').select('ts,by_name,campaign,change').order('ts', { ascending: false }).limit(500),
+  ]);
+  const err = camps.error || hist.error;
+  if (err) throw err.message;
+  db = {
+    campaigns: camps.data.map(r => r.data),
+    history: hist.data.map(r => ({ ts: r.ts, by: r.by_name, campaign: r.campaign, change: r.change })),
+  };
+  const firstVisit = !db.campaigns.length;
+  if (firstVisit) db.campaigns = seed().campaigns;
   db.campaigns.forEach(c => C.fillStats(c));
-  save();
+  if (firstVisit) await persist(); // save the sample campaigns
 }
-const save = () => localStorage.setItem('adp:data:' + session.email, JSON.stringify(db));
+
+// Upserts every campaign and inserts history rows queued since the last save.
+async function persist() {
+  const n = pending.length, rows = pending.slice(0, n).map(h => ({ ts: h.ts, by_name: h.by, campaign: h.campaign, change: h.change }));
+  const a = await sb.from('campaigns').upsert(db.campaigns.map(c => ({ id: c.id, data: c })));
+  if (a.error) throw a.error.message;
+  if (rows.length) {
+    const b = await sb.from('history').insert(rows);
+    if (b.error) throw b.error.message;
+  }
+  pending.splice(0, n);
+}
+const save = () => persist().catch(e => toast(`Could not save: ${e}`, true));
 const log = (campaign, change) => {
-  db.history.unshift({ ts: new Date().toISOString(), by: session.name, campaign, change });
+  const h = { ts: new Date().toISOString(), by: session.name, campaign, change };
+  db.history.unshift(h);
   db.history.length = Math.min(db.history.length, 500);
+  pending.push(h);
   save();
 };
 const find = id => db.campaigns.find(c => c.id === id);
@@ -79,10 +108,6 @@ function readAd(f) {
   return a;
 }
 
-async function hash(s) {
-  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
-  return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
-}
 
 // ---------- small components ----------
 const range = n => [C.addDays(C.today(), -(n - 1)), C.today()];
@@ -179,7 +204,7 @@ function loginView() {
   return `<div class="auth"><form class="card" data-form="auth">
     <div class="brand">▲ AdPilot</div>
     <h1>${s ? 'Create your account' : 'Sign in'}</h1>
-    <p class="muted">Demo platform. Accounts and data stay in this browser.</p>
+    <p class="muted">Demo platform. Accounts and data are stored in Supabase.</p>
     ${s ? '<label>Full name<input name="fullname" required autocomplete="name"></label>' : ''}
     <label>Email<input name="email" type="email" required autocomplete="email"></label>
     <label>Password<input name="password" type="password" required minlength="6" autocomplete="${s ? 'new-password' : 'current-password'}"></label>
@@ -280,10 +305,17 @@ function historyView() {
 }
 
 // ---------- render ----------
+async function boot() {
+  const { data } = await sb.auth.getSession();
+  if (data.session) session = toSession(data.session.user);
+  if (session) await load().catch(e => toast(`Could not load data: ${e}`, true));
+  render();
+}
+
 function render() {
   const app = document.getElementById('app');
   if (!session) return (app.innerHTML = loginView());
-  if (!db) load();
+  if (!db) return (app.innerHTML = '<p class="muted">Loading…</p>');
   const [, route = 'overview', id] = location.hash.split('/');
   const views = { overview, campaigns: campaignsView, campaign: () => campaignView(id), new: newCampaignView, analytics: analyticsView, planner: plannerView, history: historyView };
   app.innerHTML = shell(route, (views[route] || overview)());
@@ -300,18 +332,19 @@ function toast(msg, bad) {
 // ---------- events ----------
 const forms = {
   async auth(f) {
-    const email = f.elements.email.value.trim().toLowerCase();
-    // shortcut: client-side hashed passwords only, fine for a demo; a real product needs a server-side auth backend.
-    const pw = await hash(email + ':' + f.elements.password.value);
-    const users = JSON.parse(localStorage.getItem('adp:users') || '{}');
+    const email = f.elements.email.value.trim(), password = f.elements.password.value;
     if (ui.signup) {
-      if (users[email]) throw 'An account with this email already exists';
-      users[email] = { name: f.elements.fullname.value.trim(), pw };
-      localStorage.setItem('adp:users', JSON.stringify(users));
-    } else if (users[email]?.pw !== pw) throw 'Wrong email or password';
-    session = { email, name: users[email].name };
-    localStorage.setItem('adp:session', JSON.stringify(session));
-    db = null; ui.signup = false;
+      const { data, error } = await sb.auth.signUp({ email, password, options: { data: { name: f.elements.fullname.value.trim() } } });
+      if (error) throw error.message;
+      if (!data.session) return toast('Check your email to confirm your account, then sign in');
+      session = toSession(data.user);
+    } else {
+      const { data, error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) throw error.message;
+      session = toSession(data.user);
+    }
+    ui.signup = false;
+    await load();
     location.hash = '#/overview';
   },
   create(f) {
@@ -365,7 +398,7 @@ const forms = {
 };
 
 const actions = {
-  logout() { localStorage.removeItem('adp:session'); session = db = null; location.hash = ''; },
+  async logout() { await sb.auth.signOut(); session = db = null; location.hash = ''; },
   toggleSignup() { ui.signup = !ui.signup; },
   applyBudget(d) {
     const c = find(d.id), nb = Math.ceil(c.budget * 1.25);
@@ -419,11 +452,12 @@ document.addEventListener('submit', async e => {
   render();
 });
 
-document.addEventListener('click', e => {
+document.addEventListener('click', async e => {
   const el = e.target.closest('[data-act]');
   if (!el || !actions[el.dataset.act]) return;
   e.preventDefault();
-  actions[el.dataset.act](el.dataset);
+  try { await actions[el.dataset.act](el.dataset); }
+  catch (err) { return toast(String(err), true); }
   render();
 });
 
@@ -440,4 +474,4 @@ document.addEventListener('change', e => {
 });
 
 window.addEventListener('hashchange', render);
-render();
+boot();
